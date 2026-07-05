@@ -2,14 +2,19 @@
 """Parse Sysmon Event ID 1 (Process Creation) XML and emit key fields as JSON.
 
 Usage:
-    python parser.py <path-to-sysmon-xml> [--image X] [--user Y] [--integrity LEVEL]
+    python3 parser.py <path-to-sysmon-xml> [--image X] [--user Y]
+        [--integrity LEVEL] [--commandline TEXT ...] [--format json|jsonl|csv]
 
-Without filters, outputs a single JSON object for one event, or a JSON array
-when the file contains multiple <Event> records. When any filter is supplied the
-output is always a JSON array (even for zero or one match). See CLAUDE.md for the
-field spec.
+Output formats (--format, default json):
+    json  - pretty-printed. Without filters, a single JSON object for one event
+            or a JSON array for many; with any filter, always a JSON array.
+    jsonl - one compact JSON object per line (streaming / line-oriented tools).
+    csv   - CSV with a header row and a fixed column order.
+
+See CLAUDE.md for the field spec.
 """
 import argparse
+import csv
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -40,6 +45,11 @@ EVENTDATA_FIELDS = [
 # Valid Windows/Sysmon integrity levels, used to constrain the --integrity
 # filter choices. Ordered high-to-low privilege for readability.
 INTEGRITY_LEVELS = ["System", "High", "Medium", "Low"]
+
+# Full output key order, matching what parse_event() produces: the two
+# <System> fields lead, then the <EventData> fields. Used as the CSV header /
+# column order so it stays in lockstep with the JSON key order.
+FIELDNAMES = ["EventID", "Computer"] + EVENTDATA_FIELDS
 
 
 def _find(elem, tag):
@@ -172,6 +182,33 @@ def filter_events(events, image=None, user=None, integrity=None, commandline=Non
             if event_matches(e, image, user, integrity, commandline)]
 
 
+def compute_stats(events):
+    """Summarize a list of event dicts into a small stats object.
+
+    # This stats feature is for quick triage to understand what's in a file
+    # before deep analysis.
+
+    Returns total count, the distinct Images and Users (count + sorted values),
+    and a breakdown of events per IntegrityLevel. None/absent field values are
+    dropped from the unique lists; a missing IntegrityLevel is bucketed under
+    "(none)" so it still shows up in the breakdown rather than vanishing.
+    """
+    images = sorted({e["Image"] for e in events if e.get("Image")})
+    users = sorted({e["User"] for e in events if e.get("User")})
+
+    by_integrity = {}
+    for e in events:
+        level = e.get("IntegrityLevel") or "(none)"
+        by_integrity[level] = by_integrity.get(level, 0) + 1
+
+    return {
+        "total_events": len(events),
+        "unique_images": {"count": len(images), "values": images},
+        "unique_users": {"count": len(users), "values": users},
+        "events_by_integrity_level": dict(sorted(by_integrity.items())),
+    }
+
+
 def main(argv):
     # argparse handles usage, --help, and validation of --integrity choices,
     # replacing the old manual argument-count check.
@@ -188,6 +225,14 @@ def main(argv):
                              "(case-insensitive). Repeat to match ANY of several "
                              "terms. Use the = form for values starting with '-', "
                              "e.g. --commandline=-enc")
+    parser.add_argument("--format", choices=["json", "jsonl", "csv"],
+                        default="json",
+                        help="output format: json (default, pretty array/object), "
+                             "jsonl (one JSON object per line), or csv (with header)")
+    parser.add_argument("--stats", action="store_true",
+                        help="instead of events, print summary statistics "
+                             "(total, unique images/users, integrity breakdown) "
+                             "as JSON; honors any filters. Ignores --format.")
     args = parser.parse_args(argv[1:])
 
     # Always parse to a list so filtering has a uniform input.
@@ -202,19 +247,47 @@ def main(argv):
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    # When any filter is supplied, always emit an array (even for 0 or 1 match)
-    # so scripted consumers get a predictable shape. With no filter, preserve
-    # the original object-for-one / array-for-many behavior.
+    # Apply filters if any were supplied. `selected` is always a list; the
+    # json format below re-applies the object-for-one special case.
     filtering = any(x is not None
                     for x in (args.image, args.user, args.integrity, args.commandline))
     if filtering:
-        result = filter_events(events, args.image, args.user, args.integrity,
-                               args.commandline)
+        selected = filter_events(events, args.image, args.user, args.integrity,
+                                 args.commandline)
     else:
-        result = events[0] if len(events) == 1 else events
+        selected = events
 
-    # Pretty-print so the JSON is readable when piped to a terminal or file.
-    print(json.dumps(result, indent=2))
+    # --stats short-circuits event output: emit the triage summary and stop.
+    # It reflects the filtered set, so `--user X --stats` summarizes just X's
+    # events. Always JSON (the shape is a single object, not per-event rows).
+    if args.stats:
+        print(json.dumps(compute_stats(selected), indent=2))
+        return 0
+
+    if args.format == "jsonl":
+        # One compact JSON object per line — friendly for streaming and for
+        # line-oriented tools (grep, jq -c, etc.).
+        for event in selected:
+            print(json.dumps(event))
+    elif args.format == "csv":
+        # Fixed column order (FIELDNAMES) so the header is stable across runs.
+        # DictWriter renders None as an empty cell and quotes values containing
+        # commas/quotes/newlines (e.g. CommandLine). newline handling is left to
+        # print()/stdout; we pass lineterminator="\n" to avoid stray blank rows.
+        writer = csv.DictWriter(sys.stdout, fieldnames=FIELDNAMES,
+                                lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(selected)
+    else:
+        # json: when any filter is supplied, always emit an array (even for 0 or
+        # 1 match) so scripted consumers get a predictable shape. With no filter,
+        # preserve the original object-for-one / array-for-many behavior.
+        # Pretty-print so the JSON is readable when piped to a terminal or file.
+        if filtering:
+            result = selected
+        else:
+            result = selected[0] if len(selected) == 1 else selected
+        print(json.dumps(result, indent=2))
     return 0
 
 

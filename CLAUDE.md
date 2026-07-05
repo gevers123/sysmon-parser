@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status
 
-No source code exists yet — this file captures the agreed project spec so implementation can start from it. Fill in the Commands section (and remove this Status note) once code lands.
+The parser (`parser.py`) is implemented and working. **When resuming, read [STATE.md](STATE.md) first** for the current working state (git status, what runs, next steps); [HANDOFF.md](HANDOFF.md) has the fuller orientation and design rationale. The Commands section below is still a TODO.
 
 ## Project purpose
 
